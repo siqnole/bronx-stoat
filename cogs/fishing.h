@@ -101,10 +101,44 @@ private:
   std::vector<FishDef> fish_pool_;
 
   std::unordered_map<std::string, ShopSession>  shop_sessions_;
+  std::unordered_map<std::string, int>          shop_bot_unreacts_;
   std::unordered_map<std::string, BossSession>  boss_sessions_;
   std::unordered_map<std::string, EquipSession> equip_sessions_;
   std::unordered_map<std::string, FishdexSession> fishdex_sessions_;
   std::mutex shop_mutex_;
+
+  struct ShopPage {
+    uint32_t colour = 0x3498DB;
+    std::string title;
+    std::string body;
+  };
+
+  struct ShopCatalogPages {
+    std::vector<ShopPage> pages;
+    int rods_start = 0;
+    int prestige_rods_start = 0;
+    int baits_start = 0;
+    int prestige_baits_start = 0;
+    int enchants_start = 0;
+  };
+
+  static std::string clamp_embed_desc(const std::string &s, size_t max_bytes = 1950) {
+    if (s.size() <= max_bytes) return s;
+    size_t len = max_bytes > 3 ? max_bytes - 3 : max_bytes;
+    while (len > 0 && (static_cast<unsigned char>(s[len]) & 0xC0) == 0x80) {
+      --len;
+    }
+    return s.substr(0, len) + "...";
+  }
+
+  static std::string normalize_emoji(std::string emoji) {
+    const std::string fe0f = "\xEF\xB8\x8F";
+    size_t pos = 0;
+    while ((pos = emoji.find(fe0f, pos)) != std::string::npos) {
+      emoji.erase(pos, fe0f.size());
+    }
+    return emoji;
+  }
 
   void init_catalogs() {
     // 1. Rods Catalog
@@ -834,7 +868,7 @@ public:
         }
       }
     }
-    embed.set_description(desc);
+    embed.set_description(clamp_embed_desc(desc));
     payload.add_embed(embed);
     return payload;
   }
@@ -876,7 +910,7 @@ public:
         "🐠 **SEASONAL TROPHY FISH:**\n"
         "• `summer_sunfish` — **Summer Sun-Fish** (30 Tokens) — *Sells for "
         "2,500,000 coins!*\n";
-    embed.set_description(desc);
+    embed.set_description(clamp_embed_desc(desc));
     payload.add_embed(embed);
     return payload;
   }
@@ -1203,165 +1237,172 @@ public:
     return payload;
   }
 
-  // Interactive Shop Paginator Renderer (7 Total Pages)
-  stoatpp::models::MessagePayload render_shop_page(
-      int page_idx, const std::string &prefix = ".") {
-    if (page_idx < 0)
-      page_idx = 0;
-    if (page_idx >= 7)
-      page_idx = 6;
+  ShopCatalogPages build_shop_pages(const std::string &prefix = ".") const {
+    ShopCatalogPages cat;
+    constexpr size_t kPageBudget = 1600;
 
-    stoatpp::models::MessagePayload payload;
-    payload.content = " ";
-    stoatpp::models::Embed embed;
+    auto append_section = [&](uint32_t colour,
+                              const std::string &base_title,
+                              const std::string &header,
+                              const std::vector<std::string> &entries,
+                              size_t max_items_per_page,
+                              const std::string &section_footer = "") {
+      std::vector<std::string> bodies;
+      std::string cur = header;
+      size_t count_in_page = 0;
 
-    std::string footer_nav =
-        "\n\n*Page " + std::to_string(page_idx + 1) +
-        " of 7 | React ◀ ▶ to navigate or type `" + prefix +
-        "shop fishing <1-7/category>`*";
+      for (const auto &entry : entries) {
+        if (count_in_page > 0 &&
+            (count_in_page >= max_items_per_page ||
+             cur.size() + entry.size() > kPageBudget)) {
+          bodies.push_back(cur);
+          cur = header;
+          count_in_page = 0;
+        }
+        cur += entry;
+        ++count_in_page;
+      }
 
-    // Separate standard baits into 2 groups
-    std::vector<BaitDef> std_baits;
-    std::vector<BaitDef> prest_baits;
-    for (const auto &b : baits_) {
-      if (b.req_prestige > 0)
-        prest_baits.push_back(b);
-      else
-        std_baits.push_back(b);
+      if (!section_footer.empty()) {
+        if (count_in_page > 0 && cur.size() + section_footer.size() > kPageBudget) {
+          bodies.push_back(cur);
+          cur = section_footer;
+        } else {
+          cur += section_footer;
+        }
+      }
+
+      if (!cur.empty() || bodies.empty()) {
+        bodies.push_back(cur);
+      }
+
+      for (size_t i = 0; i < bodies.size(); ++i) {
+        std::string title = base_title;
+        if (bodies.size() > 1) {
+          title += " (Part " + std::to_string(i + 1) + "/" +
+                   std::to_string(bodies.size()) + ")";
+        }
+        cat.pages.push_back({colour, title, bodies[i]});
+      }
+    };
+
+    std::vector<std::string> std_rod_entries;
+    std::vector<std::string> prest_rod_entries;
+    for (const auto &r : rods_) {
+      if (r.req_prestige == 0) {
+        std::string price =
+            (r.cost > 0) ? std::to_string(r.cost) + " coins" : "Free";
+        std_rod_entries.push_back(
+            "`" + r.id + "` — **" + r.name + "** (" + price + ")\n"
+            "   Luck: **" + format_mult(r.luck_mult) + "x** | CD: **" +
+            std::to_string(r.base_cd) + "s** | Passive: *" +
+            clamp_embed_desc(r.passive_effect, 120) + "*\n");
+      } else {
+        prest_rod_entries.push_back(
+            "`" + r.id + "` — **" + r.name + "** (" +
+            std::to_string(r.token_cost) + " Tokens | Req P" +
+            std::to_string(r.req_prestige) + ")\n"
+            "   Luck: **" + format_mult(r.luck_mult) + "x** | CD: **" +
+            std::to_string(r.base_cd) + "s** | Passive: *" +
+            clamp_embed_desc(r.passive_effect, 120) + "*\n");
+      }
     }
 
-    if (page_idx == 0) {
-      embed.set_colour(0x3498DB);
-      embed.set_title("🛒 Bronx Shop — 🎣 Standard Rods (Part 1/2)");
-      std::string desc = "Buy with `" + prefix +
-                         "shop buy fishing <rod_id>`:\n\n";
-      for (size_t i = 0; i < 6 && i < rods_.size(); ++i) {
-        const auto &r = rods_[i];
-        if (r.req_prestige > 0)
-          continue;
-        std::string price =
-            (r.cost > 0) ? std::to_string(r.cost) + " coins" : "Free";
-        desc += "`" + r.id + "` — **" + r.name + "** (" + price +
-                ")\n"
-                "   Luck: **" +
-                format_mult(r.luck_mult) + "x** | CD: **" +
-                std::to_string(r.base_cd) + "s** | Passive: *" +
-                r.passive_effect + "*\n";
-      }
-      desc += footer_nav;
-      embed.set_description(desc);
-    } else if (page_idx == 1) {
-      embed.set_colour(0x3498DB);
-      embed.set_title("🛒 Bronx Shop — 🎣 Standard Rods (Part 2/2)");
-      std::string desc = "Buy with `" + prefix +
-                         "shop buy fishing <rod_id>`:\n\n";
-      for (size_t i = 6; i < 12 && i < rods_.size(); ++i) {
-        const auto &r = rods_[i];
-        if (r.req_prestige > 0)
-          continue;
-        std::string price =
-            (r.cost > 0) ? std::to_string(r.cost) + " coins" : "Free";
-        desc += "`" + r.id + "` — **" + r.name + "** (" + price +
-                ")\n"
-                "   Luck: **" +
-                format_mult(r.luck_mult) + "x** | CD: **" +
-                std::to_string(r.base_cd) + "s** | Passive: *" +
-                r.passive_effect + "*\n";
-      }
-      desc += footer_nav;
-      embed.set_description(desc);
-    } else if (page_idx == 2) {
-      embed.set_colour(0x9B59B6);
-      embed.set_title("🛒 Bronx Shop — 🔮 Prestige Rods");
-      std::string desc = "Requires Fishing Prestige. Bought with Tokens:\n\n";
-      for (const auto &r : rods_) {
-        if (r.req_prestige == 0)
-          continue;
-        desc += "`" + r.id + "` — **" + r.name + "** (" +
-                std::to_string(r.token_cost) + " Tokens | Req P" +
-                std::to_string(r.req_prestige) +
-                ")\n"
-                "   Luck: **" +
-                format_mult(r.luck_mult) + "x** | CD: **" +
-                std::to_string(r.base_cd) + "s** | Passive: *" +
-                r.passive_effect + "*\n";
-      }
-      desc += footer_nav;
-      embed.set_description(desc);
-    } else if (page_idx == 3) {
-      embed.set_colour(0x2ECC71);
-      embed.set_title("🛒 Bronx Shop — 🪱 Standard Baits (Part 1/2)");
-      std::string desc = "Buy with `" + prefix +
-                         "shop buy fishing <bait_id> [quantity]`:\n\n";
-      for (size_t i = 0; i < 5 && i < std_baits.size(); ++i) {
-        const auto &b = std_baits[i];
+    std::vector<std::string> std_bait_entries;
+    std::vector<std::string> prest_bait_entries;
+    for (const auto &b : baits_) {
+      if (b.req_prestige == 0) {
         std::string price = std::to_string(b.cost) + " coins / pack of " +
                             std::to_string(b.pack_size);
-        desc += "`" + b.id + "` — **" + b.name + "** (" + price +
-                ")\n"
-                "   Luck: **+" +
-                std::to_string(static_cast<int>(b.luck_bonus * 100)) +
-                "%** | CD: **" + std::to_string(b.cd_delta) + "s**\n";
-      }
-      desc += footer_nav;
-      embed.set_description(desc);
-    } else if (page_idx == 4) {
-      embed.set_colour(0x2ECC71);
-      embed.set_title("🛒 Bronx Shop — 🪱 Standard Baits (Part 2/2)");
-      std::string desc = "Buy with `" + prefix +
-                         "shop buy fishing <bait_id> [quantity]`:\n\n";
-      for (size_t i = 5; i < 10 && i < std_baits.size(); ++i) {
-        const auto &b = std_baits[i];
-        std::string price = std::to_string(b.cost) + " coins / pack of " +
-                            std::to_string(b.pack_size);
-        desc += "`" + b.id + "` — **" + b.name + "** (" + price +
-                ")\n"
-                "   Luck: **+" +
-                std::to_string(static_cast<int>(b.luck_bonus * 100)) +
-                "%** | CD: **" + std::to_string(b.cd_delta) + "s**\n";
-      }
-      desc += footer_nav;
-      embed.set_description(desc);
-    } else if (page_idx == 5) {
-      embed.set_colour(0x9B59B6);
-      embed.set_title("🛒 Bronx Shop — 🔮 Prestige Baits");
-      std::string desc = "High-tier bait bought with Prestige Tokens:\n\n";
-      for (const auto &b : prest_baits) {
+        std_bait_entries.push_back(
+            "`" + b.id + "` — **" + b.name + "** (" + price + ")\n"
+            "   Luck: **+" + std::to_string(static_cast<int>(b.luck_bonus * 100)) +
+            "%** | CD: **" + std::to_string(b.cd_delta) + "s**\n");
+      } else {
         std::string price = std::to_string(b.token_cost) + " Tokens (Req P" +
                             std::to_string(b.req_prestige) + ") / pack of " +
                             std::to_string(b.pack_size);
-        desc += "`" + b.id + "` — **" + b.name + "** (" + price +
-                ")\n"
-                "   Luck: **+" +
-                std::to_string(static_cast<int>(b.luck_bonus * 100)) +
-                "%** | CD: **" + std::to_string(b.cd_delta) + "s**\n";
+        prest_bait_entries.push_back(
+            "`" + b.id + "` — **" + b.name + "** (" + price + ")\n"
+            "   Luck: **+" + std::to_string(static_cast<int>(b.luck_bonus * 100)) +
+            "%** | CD: **" + std::to_string(b.cd_delta) + "s**\n");
       }
-      desc += footer_nav;
-      embed.set_description(desc);
-    } else if (page_idx == 6) {
-      embed.set_colour(0xF1C40F);
-      embed.set_title("🛒 Bronx Shop — ✨ Rod Enchants & Stat Upgrades");
-      std::string desc = "**ROD ENCHANTS:**\n";
-      for (const auto &ef : rod_effects_) {
-        if (ef.id == "none")
-          continue;
-        std::string price = (ef.cost > 0)
-                                ? std::to_string(ef.cost) + " coins"
-                                : std::to_string(ef.token_cost) + " Tokens";
-        desc += "`" + ef.id + "` — **" + ef.name + "** (" + price +
-                ")\n"
-                "   " +
-                ef.desc + "\n";
-      }
-      desc += "\n**ROD STAT UPGRADES:**\n"
-              "Use `" + prefix + "fish upgrade <stat>` to upgrade:\n"
-              "• `luck` (+15% Luck/lvl) | `cooldown` (-1s CD/lvl)\n"
-              "• `double` (+5% Double Catch/lvl) | `rare` (+10% Rare "
-              "Multiplier/lvl)\n";
-      desc += footer_nav;
-      embed.set_description(desc);
     }
 
+    std::vector<std::string> enchant_entries;
+    for (const auto &ef : rod_effects_) {
+      if (ef.id == "none")
+        continue;
+      std::string price = (ef.cost > 0)
+                              ? std::to_string(ef.cost) + " coins"
+                              : std::to_string(ef.token_cost) + " Tokens";
+      enchant_entries.push_back(
+          "`" + ef.id + "` — **" + ef.name + "** (" + price + ")\n"
+          "   " + clamp_embed_desc(ef.desc, 160) + "\n");
+    }
+
+    cat.rods_start = static_cast<int>(cat.pages.size());
+    append_section(0x3498DB, "🛒 Bronx Shop — 🎣 Standard Rods",
+                   "Buy with `" + prefix + "shop buy fishing <rod_id>`:\n\n",
+                   std_rod_entries, 6);
+
+    cat.prestige_rods_start = static_cast<int>(cat.pages.size());
+    append_section(0x9B59B6, "🛒 Bronx Shop — 🔮 Prestige Rods",
+                   "Requires Fishing Prestige. Bought with Tokens:\n\n",
+                   prest_rod_entries, 6);
+
+    cat.baits_start = static_cast<int>(cat.pages.size());
+    append_section(0x2ECC71, "🛒 Bronx Shop — 🪱 Standard Baits",
+                   "Buy with `" + prefix +
+                       "shop buy fishing <bait_id> [quantity]`:\n\n",
+                   std_bait_entries, 5);
+
+    cat.prestige_baits_start = static_cast<int>(cat.pages.size());
+    append_section(0x9B59B6, "🛒 Bronx Shop — 🔮 Prestige Baits",
+                   "High-tier bait bought with Prestige Tokens:\n\n",
+                   prest_bait_entries, 6);
+
+    cat.enchants_start = static_cast<int>(cat.pages.size());
+    std::string stat_upgrades =
+        "\n**ROD STAT UPGRADES:**\n"
+        "Use `" + prefix + "fish upgrade <stat>` to upgrade:\n"
+        "• `luck` (+15% Luck/lvl) | `cooldown` (-1s CD/lvl)\n"
+        "• `double` (+5% Double Catch/lvl) | `rare` (+10% Rare Multiplier/lvl)\n";
+    append_section(0xF1C40F, "🛒 Bronx Shop — ✨ Rod Enchants & Stat Upgrades",
+                   "**ROD ENCHANTS:**\n", enchant_entries, 6, stat_upgrades);
+
+    return cat;
+  }
+
+  // Interactive Shop Paginator Renderer (dynamically paginated to stay under Stoat's 2000-char embed limit)
+  stoatpp::models::MessagePayload render_shop_page(
+      int page_idx, const std::string &prefix = ".") {
+    auto catalog = build_shop_pages(prefix);
+    int total_pages = static_cast<int>(catalog.pages.size());
+    if (total_pages <= 0) {
+      stoatpp::models::MessagePayload payload;
+      payload.content = "Shop is currently empty.";
+      return payload;
+    }
+    if (page_idx < 0)
+      page_idx = 0;
+    if (page_idx >= total_pages)
+      page_idx = total_pages - 1;
+
+    const auto &pg = catalog.pages[page_idx];
+    stoatpp::models::MessagePayload payload;
+    payload.content = " ";
+    stoatpp::models::Embed embed;
+    embed.set_colour(pg.colour);
+    embed.set_title(pg.title);
+
+    std::string footer_nav =
+        "\n\n*Page " + std::to_string(page_idx + 1) +
+        " of " + std::to_string(total_pages) +
+        " | React ◀ ▶ to navigate or type `" + prefix +
+        "shop fishing <1-" + std::to_string(total_pages) + "/category>`*";
+
+    embed.set_description(clamp_embed_desc(pg.body + footer_nav));
     payload.add_embed(embed);
     payload.set_interactions({"⏪", "◀", "▶", "⏩"});
     return payload;
@@ -1371,6 +1412,10 @@ public:
                            const std::string &author_id,
                            const std::string &arg,
                            const std::string &prefix = ".") {
+    auto catalog = build_shop_pages(prefix);
+    int total_pages = static_cast<int>(catalog.pages.size());
+    if (total_pages <= 0) total_pages = 1;
+
     int start_page = 0;
     std::string lower_arg = arg;
     std::transform(lower_arg.begin(), lower_arg.end(), lower_arg.begin(),
@@ -1379,33 +1424,35 @@ public:
     if (!lower_arg.empty()) {
       try {
         int p = std::stoi(lower_arg);
-        if (p >= 1 && p <= 7)
+        if (p >= 1 && p <= total_pages)
           start_page = p - 1;
       } catch (...) {
         if (lower_arg == "rod" || lower_arg == "rods")
-          start_page = 0;
+          start_page = catalog.rods_start;
         else if (lower_arg == "prestige" || lower_arg == "prest")
-          start_page = 2;
+          start_page = catalog.prestige_rods_start;
         else if (lower_arg == "bait" || lower_arg == "baits" ||
                  lower_arg == "standard-bait")
-          start_page = 3;
-        else if (lower_arg == "prestige-bait" || lower_arg == "token-bait")
-          start_page = 5;
+          start_page = catalog.baits_start;
+        else if (lower_arg == "prestige-bait" || lower_arg == "token-bait" ||
+                 lower_arg == "prestigebait" || lower_arg == "pb")
+          start_page = catalog.prestige_baits_start;
         else if (lower_arg == "effect" || lower_arg == "effects" ||
                  lower_arg == "enchant" || lower_arg == "enchants" ||
+                 lower_arg == "enchantment" || lower_arg == "enchantments" ||
                  lower_arg == "upgrade" || lower_arg == "upgrades")
-          start_page = 6;
+          start_page = catalog.enchants_start;
       }
     }
 
     auto payload = render_shop_page(start_page, prefix);
 
     bot.send_message(channel_id, payload,
-                     [this, start_page, author_id, prefix](stoatpp::models::Message res,
-                                                           bool success) {
-                       if (success) {
+                     [this, start_page, total_pages, author_id, prefix](stoatpp::models::Message res,
+                                                                        bool success) {
+                       if (success && !res.id.empty()) {
                          std::lock_guard<std::mutex> lock(shop_mutex_);
-                         shop_sessions_[res.id] = {start_page, 7, author_id, prefix};
+                         shop_sessions_[res.id] = {start_page, total_pages, author_id, prefix};
                        }
                      });
   }
@@ -1598,9 +1645,15 @@ public:
       desc += "*You do not own any bait. Visit `.shop fishing bait` to buy some!*\n";
     }
 
-    embed.set_description(desc);
+    if (emojis.size() > 20) {
+      emojis.resize(20);
+    }
+
+    embed.set_description(clamp_embed_desc(desc));
     payload.add_embed(embed);
-    payload.set_interactions(emojis);
+    if (!emojis.empty()) {
+      payload.set_interactions(emojis);
+    }
 
     bot.send_message(channel_id, payload, [this, author_id, emojis](stoatpp::models::Message res, bool success) {
       if (success) {
@@ -1973,49 +2026,98 @@ public:
          },
          "Economy"});
 
+    auto handle_shop_nav = [this, &bot](const std::string &channel_id,
+                                        const std::string &msg_id,
+                                        const std::string &user_id,
+                                        const std::string &raw_emoji,
+                                        bool should_unreact) -> bool {
+      std::unique_lock<std::mutex> lock(shop_mutex_);
+      auto it_s = shop_sessions_.find(msg_id);
+      if (it_s == shop_sessions_.end())
+        return false;
+
+      int page = it_s->second.current_page;
+      int max_pages = it_s->second.max_pages;
+      if (max_pages <= 0) max_pages = 1;
+      std::string prefix = it_s->second.prefix;
+      std::string emoji = normalize_emoji(raw_emoji);
+
+      bool changed = false;
+      if (emoji == "⏪" || emoji == "⏮") {
+        page = 0;
+        changed = true;
+      } else if (emoji == "◀" || emoji == "⬅") {
+        page = (page - 1 + max_pages) % max_pages;
+        changed = true;
+      } else if (emoji == "▶" || emoji == "➡") {
+        page = (page + 1) % max_pages;
+        changed = true;
+      } else if (emoji == "⏩" || emoji == "⏭") {
+        page = max_pages - 1;
+        changed = true;
+      }
+
+      auto unreact_with_tracking = [this, &bot, channel_id, msg_id, raw_emoji, user_id]() {
+        std::string key = msg_id + ":" + user_id + ":" + raw_emoji;
+        {
+          std::lock_guard<std::mutex> l(shop_mutex_);
+          shop_bot_unreacts_[key]++;
+        }
+        bot.unreact_from_message(channel_id, msg_id, raw_emoji, user_id,
+                                 [this, key](bool ok) {
+                                   if (!ok) {
+                                     std::lock_guard<std::mutex> l(shop_mutex_);
+                                     auto bit = shop_bot_unreacts_.find(key);
+                                     if (bit != shop_bot_unreacts_.end()) {
+                                       if (--bit->second <= 0)
+                                         shop_bot_unreacts_.erase(bit);
+                                     }
+                                   }
+                                 });
+      };
+
+      if (changed) {
+        it_s->second.current_page = page;
+        lock.unlock();
+        auto payload = render_shop_page(page, prefix);
+        bot.edit_message(channel_id, msg_id, payload,
+                         [should_unreact, unreact_with_tracking](auto, bool) {
+                           if (should_unreact) unreact_with_tracking();
+                         });
+      } else {
+        lock.unlock();
+        if (should_unreact) unreact_with_tracking();
+      }
+      return true;
+    };
+
+    // Handle user-initiated unreact on shop paginator (when bot lacks ManageMessages)
+    bot.on_message_unreact([this, &bot, handle_shop_nav](const stoatpp::events::MessageUnreact &e) {
+      if (e.user_id == bot.current_user().id)
+        return;
+      std::string key = e.id + ":" + e.user_id + ":" + e.emoji_id;
+      {
+        std::lock_guard<std::mutex> l(shop_mutex_);
+        auto it = shop_bot_unreacts_.find(key);
+        if (it != shop_bot_unreacts_.end()) {
+          if (--it->second <= 0)
+            shop_bot_unreacts_.erase(it);
+          return;
+        }
+      }
+      handle_shop_nav(e.channel_id, e.id, e.user_id, e.emoji_id, false);
+    });
+
     // Interactive reaction pagination handler for shop & boss paginators
-    bot.on_message_react([this, &bot](const stoatpp::events::MessageReact &e) {
+    bot.on_message_react([this, &bot, handle_shop_nav](const stoatpp::events::MessageReact &e) {
       if (e.user_id == bot.current_user().id)
         return;
 
-      std::unique_lock<std::mutex> lock(shop_mutex_);
-      auto it_s = shop_sessions_.find(e.id);
-      if (it_s != shop_sessions_.end()) {
-        int page = it_s->second.current_page;
-        int max_pages = it_s->second.max_pages;
-        std::string prefix = it_s->second.prefix;
-
-        bool changed = false;
-        if (e.emoji_id == "⏪" || e.emoji_id == "⏮" || e.emoji_id == "⏮️") {
-          page = 0;
-          changed = true;
-        } else if (e.emoji_id == "◀" || e.emoji_id == "⬅" ||
-                   e.emoji_id == "◀️") {
-          page = (page - 1 + max_pages) % max_pages;
-          changed = true;
-        } else if (e.emoji_id == "▶" || e.emoji_id == "➡" ||
-                   e.emoji_id == "▶️") {
-          page = (page + 1) % max_pages;
-          changed = true;
-        } else if (e.emoji_id == "⏩" || e.emoji_id == "⏭" ||
-                   e.emoji_id == "⏭️") {
-          page = max_pages - 1;
-          changed = true;
-        }
-
-        if (changed) {
-          shop_sessions_[e.id].current_page = page;
-          lock.unlock();
-          auto payload = render_shop_page(page, prefix);
-          bot.edit_message(e.channel_id, e.id, payload, [&bot, e](auto, bool) {
-            bot.unreact_from_message(e.channel_id, e.id, e.emoji_id, e.user_id);
-          });
-        } else {
-          lock.unlock();
-          bot.unreact_from_message(e.channel_id, e.id, e.emoji_id, e.user_id);
-        }
+      if (handle_shop_nav(e.channel_id, e.id, e.user_id, e.emoji_id, true)) {
         return;
       }
+
+      std::unique_lock<std::mutex> lock(shop_mutex_);
 
       auto it_b = boss_sessions_.find(e.id);
       if (it_b != boss_sessions_.end()) {
@@ -3531,11 +3633,36 @@ public:
              } else {
                int rank = 1;
                for (const auto &f : top_odds) {
-                 int64_t one_in_x = static_cast<int64_t>(
-                     std::round(1.0 / f.rarest_catch_odds));
+                 double one_in_d = (f.rarest_catch_odds > 0.0)
+                                       ? (1.0 / f.rarest_catch_odds)
+                                       : 0.0;
+                 std::string odds_str;
+                 if (one_in_d >= 1e9) {
+                   int exp = static_cast<int>(std::floor(std::log10(one_in_d)));
+                   double mantissa = one_in_d / std::pow(10.0, exp);
+                   if (mantissa >= 9.995) {
+                     mantissa /= 10.0;
+                     exp += 1;
+                   }
+                   char buf[32];
+                   std::snprintf(buf, sizeof(buf), "%.2f", mantissa);
+                   std::string m(buf);
+                   if (m.find('.') != std::string::npos) {
+                     while (!m.empty() && m.back() == '0') m.pop_back();
+                     if (!m.empty() && m.back() == '.') m.pop_back();
+                   }
+                   odds_str = m + "e" + std::to_string(exp);
+                 } else {
+                   int64_t one_in_x = static_cast<int64_t>(std::llround(one_in_d));
+                   std::string digits = std::to_string(one_in_x);
+                   for (size_t i = 0; i < digits.size(); ++i) {
+                     if (i > 0 && (digits.size() - i) % 3 == 0) odds_str.push_back(',');
+                     odds_str.push_back(digits[i]);
+                   }
+                 }
                  desc += "**#" + std::to_string(rank) + "** <@" + f.user_id +
                          "> — " + f.rarest_catch_name + " `(1 in " +
-                         std::to_string(one_in_x) + ")`\n";
+                         odds_str + ")`\n";
                  rank++;
                }
              }

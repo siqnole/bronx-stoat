@@ -20,6 +20,9 @@ public:
         int current_page_idx = 0;
         std::string user_id;
         std::string prefix;
+        std::string server_id;
+        std::vector<std::string> categories;
+        std::unordered_map<std::string, std::vector<stoatpp::Command>> commands_by_cat;
     };
 
     struct PromptSession {
@@ -29,10 +32,29 @@ public:
 
 private:
     std::unordered_map<std::string, HelpSession> help_sessions_;
+    std::unordered_map<std::string, int> pending_bot_unreacts_;
     std::mutex help_mutex_;
 
     std::unordered_map<std::string, PromptSession> pending_prompts_;
     std::mutex prompt_mutex_;
+
+    static std::string normalize_emoji(std::string emoji) {
+        const std::string fe0f = "\xEF\xB8\x8F";
+        size_t pos = 0;
+        while ((pos = emoji.find(fe0f, pos)) != std::string::npos) {
+            emoji.erase(pos, fe0f.size());
+        }
+        return emoji;
+    }
+
+    static std::string clamp_utf8(const std::string& s, size_t max_bytes) {
+        if (s.size() <= max_bytes) return s;
+        size_t len = max_bytes > 3 ? max_bytes - 3 : max_bytes;
+        while (len > 0 && (static_cast<unsigned char>(s[len]) & 0xC0) == 0x80) {
+            --len;
+        }
+        return s.substr(0, len) + "...";
+    }
 
 public:
     void register_handlers(stoatpp::cluster& bot) override {
@@ -146,14 +168,17 @@ public:
                                 cog_session.current_page_idx = 0;
                                 cog_session.user_id = msg.author.id;
                                 cog_session.prefix = prefix;
+                                cog_session.server_id = msg.server_id;
+                                cog_session.categories = categories_cog;
+                                cog_session.commands_by_cat = commands_by_cat_cog;
 
                                 auto cog_payload = render_help_page(bot, categories_cog, commands_by_cat_cog, cog_session, prefix);
                                 cog_payload.set_interactions({"⏪", "◀", "🟦", "▶", "⏩"});
 
-                                bot.send_message(msg.channel_id, cog_payload, [this, msg, prefix, cog_idx](stoatpp::models::Message res, bool success) {
-                                    if (success) {
+                                bot.send_message(msg.channel_id, cog_payload, [this, cog_session](stoatpp::models::Message res, bool success) {
+                                    if (success && !res.id.empty()) {
                                         std::lock_guard<std::mutex> lock(help_mutex_);
-                                        help_sessions_[res.id] = {cog_idx, 0, msg.author.id, prefix};
+                                        help_sessions_[res.id] = cog_session;
                                     }
                                 });
                                 return;
@@ -388,16 +413,17 @@ public:
                     session.current_page_idx = 0;
                     session.user_id = msg.author.id;
                     session.prefix = prefix;
+                    session.server_id = msg.server_id;
+                    session.categories = categories;
+                    session.commands_by_cat = commands_by_cat;
 
                     auto payload = render_help_page(bot, categories, commands_by_cat, session, prefix);
                     payload.set_interactions({"⏪", "◀", "🟦", "▶", "⏩"});
 
-                    bot.send_message(msg.channel_id, payload, [this, msg, prefix](stoatpp::models::Message res, bool success) {
-                        if (success) {
-                            {
-                                std::lock_guard<std::mutex> lock(help_mutex_);
-                                help_sessions_[res.id] = {0, 0, msg.author.id, prefix};
-                            }
+                    bot.send_message(msg.channel_id, payload, [this, session](stoatpp::models::Message res, bool success) {
+                        if (success && !res.id.empty()) {
+                            std::lock_guard<std::mutex> lock(help_mutex_);
+                            help_sessions_[res.id] = session;
                         }
                     });
                 };
@@ -417,156 +443,157 @@ public:
             "General"
         });
 
-        bot.on_message_react([this, &bot](const stoatpp::events::MessageReact& e) {
-            std::unique_lock<std::mutex> lock(help_mutex_);
-            auto it = help_sessions_.find(e.id);
-            if (it == help_sessions_.end()) return;
+        auto handle_help_nav = [this, &bot](const std::string& channel_id,
+                                            const std::string& msg_id,
+                                            const std::string& user_id,
+                                            const std::string& raw_emoji,
+                                            bool should_unreact) {
+            try {
+                if (user_id == bot.current_user().id) return;
 
-            auto session = it->second;
-            if (e.user_id == bot.current_user().id) return;
-            if (e.user_id != session.user_id) {
-                lock.unlock();
-                bot.unreact_from_message(e.channel_id, e.id, e.emoji_id, e.user_id);
-                return;
-            }
-
-            std::string server_id;
-            auto chan_opt = bot.get_channel(e.channel_id);
-            if (chan_opt && chan_opt->server) {
-                server_id = *chan_opt->server;
-            }
-
-            std::optional<stoatpp::models::Member> mem_opt;
-            if (!server_id.empty()) {
-                mem_opt = bot.get_member(server_id, session.user_id);
-            }
-
-            auto has_cmd_permission_react = [&](const stoatpp::Command& cmd) -> bool {
-                if (cmd.required_permissions == 0) return true;
-                if (server_id.empty()) return false;
-                if (!mem_opt) return false;
-                auto server = bot.get_server(server_id);
-                if (!server) return false;
-                return bot.has_permission(*server, *mem_opt, cmd.required_permissions);
-            };
-
-            // Gather categories and commands again
-            auto all_cmds = bot.get_commands();
-            std::unordered_map<std::string, std::vector<stoatpp::Command>> commands_by_cat;
-            std::vector<std::string> categories;
-            bool is_owner = bot.is_owner(e.user_id);
-            for (const auto& cmd : all_cmds) {
-                if (cmd.category == "Owner" && !is_owner) continue;
-                if (!has_cmd_permission_react(cmd)) continue;
-                // Check if disabled on the server
-                if (!server_id.empty() && g_db) {
-                    std::string cmd_name = cmd.name;
-                    std::string mod_name = cmd.category;
-                    std::transform(cmd_name.begin(), cmd_name.end(), cmd_name.begin(), ::tolower);
-                    std::transform(mod_name.begin(), mod_name.end(), mod_name.begin(), ::tolower);
-                    if (g_db->is_disabled(server_id, cmd_name, mod_name)) {
-                        continue;
+                auto unreact_with_tracking = [this, &bot, channel_id, msg_id, raw_emoji, user_id]() {
+                    std::string key = msg_id + ":" + user_id + ":" + raw_emoji;
+                    {
+                        std::lock_guard<std::mutex> l(help_mutex_);
+                        pending_bot_unreacts_[key]++;
                     }
+                    bot.unreact_from_message(channel_id, msg_id, raw_emoji, user_id,
+                        [this, key](bool ok) {
+                            if (!ok) {
+                                std::lock_guard<std::mutex> l(help_mutex_);
+                                auto bit = pending_bot_unreacts_.find(key);
+                                if (bit != pending_bot_unreacts_.end()) {
+                                    if (--bit->second <= 0) pending_bot_unreacts_.erase(bit);
+                                }
+                            }
+                        });
+                };
+
+                std::unique_lock<std::mutex> lock(help_mutex_);
+                auto it = help_sessions_.find(msg_id);
+                if (it == help_sessions_.end()) return;
+
+                auto session = it->second;
+                if (user_id != session.user_id) {
+                    lock.unlock();
+                    if (should_unreact) unreact_with_tracking();
+                    return;
                 }
-                std::string cat = cmd.category.empty() ? "General" : cmd.category;
-                commands_by_cat[cat].push_back(cmd);
-            }
-            for (const auto& pair : commands_by_cat) {
-                categories.push_back(pair.first);
-            }
-            std::sort(categories.begin(), categories.end(), [](const std::string& a, const std::string& b) {
-                if (a == "General") return true;
-                if (b == "General") return false;
-                return a < b;
-            });
-            for (auto& pair : commands_by_cat) {
-                std::sort(pair.second.begin(), pair.second.end(), [](const auto& a, const auto& b) {
-                    return a.name < b.name;
-                });
-            }
 
-            if (categories.empty()) return;
+                if (session.categories.empty()) return;
+                const auto& categories = session.categories;
+                const auto& commands_by_cat = session.commands_by_cat;
 
-            std::string prefix = session.prefix.empty() ? bot.config().command_prefix : session.prefix;
-
-            bool changed = false;
-            
-            // ⏪: Prev Category
-            if (e.emoji_id == "⏪" || e.emoji_id == "⏮" || e.emoji_id == "⏮️") {
-                if (session.current_category_idx > 0) {
-                    session.current_category_idx--;
-                } else {
-                    session.current_category_idx = categories.size() - 1;
-                }
-                session.current_page_idx = 0;
-                changed = true;
-            }
-            // ⏩: Next Category
-            else if (e.emoji_id == "⏩" || e.emoji_id == "⏭" || e.emoji_id == "⏭️") {
-                if (session.current_category_idx < static_cast<int>(categories.size()) - 1) {
-                    session.current_category_idx++;
-                } else {
+                if (session.current_category_idx < 0 ||
+                    session.current_category_idx >= static_cast<int>(categories.size())) {
                     session.current_category_idx = 0;
-                }
-                session.current_page_idx = 0;
-                changed = true;
-            }
-            // ◀ / ⬅: Prev Page in Category
-            else if (e.emoji_id == "◀" || e.emoji_id == "⬅" || e.emoji_id == "⬅️" || e.emoji_id == "◀️") {
-                std::string cat = categories[session.current_category_idx];
-                int cmds_size = commands_by_cat[cat].size();
-                int max_pages = (cmds_size + 2) / 3;
-                if (max_pages == 0) max_pages = 1;
-
-                if (session.current_page_idx > 0) {
-                    session.current_page_idx--;
-                } else {
-                    session.current_page_idx = max_pages - 1;
-                }
-                changed = true;
-            }
-            // ▶ / ➡: Next Page in Category
-            else if (e.emoji_id == "▶" || e.emoji_id == "➡" || e.emoji_id == "➡️" || e.emoji_id == "▶️") {
-                std::string cat = categories[session.current_category_idx];
-                int cmds_size = commands_by_cat[cat].size();
-                int max_pages = (cmds_size + 2) / 3;
-                if (max_pages == 0) max_pages = 1;
-
-                if (session.current_page_idx < max_pages - 1) {
-                    session.current_page_idx++;
-                } else {
                     session.current_page_idx = 0;
                 }
-                changed = true;
-            }
-            // 🟦: Quick Switch Prompt
-            else if (e.emoji_id == "🟦" || e.emoji_id == "U+1F7E6") {
-                {
-                    std::lock_guard<std::mutex> prompt_lock(prompt_mutex_);
-                    pending_prompts_[e.channel_id] = {e.id, e.user_id};
+
+                std::string prefix = session.prefix.empty() ? bot.config().command_prefix : session.prefix;
+                std::string emoji = normalize_emoji(raw_emoji);
+                bool changed = false;
+
+                // ⏪: Prev Category
+                if (emoji == "⏪" || emoji == "⏮") {
+                    if (session.current_category_idx > 0) {
+                        session.current_category_idx--;
+                    } else {
+                        session.current_category_idx = static_cast<int>(categories.size()) - 1;
+                    }
+                    session.current_page_idx = 0;
+                    changed = true;
                 }
-                stoatpp::models::MessagePayload prompt_payload;
-                prompt_payload.content = "<@" + e.user_id + "> enter a page number or category name to jump to:";
-                prompt_payload.delete_after = 15;
-                bot.send_message(e.channel_id, prompt_payload);
-                
-                lock.unlock();
-                bot.unreact_from_message(e.channel_id, e.id, e.emoji_id, e.user_id);
-                return;
-            }
+                // ⏩: Next Category
+                else if (emoji == "⏩" || emoji == "⏭") {
+                    if (session.current_category_idx < static_cast<int>(categories.size()) - 1) {
+                        session.current_category_idx++;
+                    } else {
+                        session.current_category_idx = 0;
+                    }
+                    session.current_page_idx = 0;
+                    changed = true;
+                }
+                // ◀ / ⬅: Prev Page in Category
+                else if (emoji == "◀" || emoji == "⬅") {
+                    const std::string& cat = categories[session.current_category_idx];
+                    auto cit = commands_by_cat.find(cat);
+                    int cmds_size = (cit != commands_by_cat.end()) ? static_cast<int>(cit->second.size()) : 0;
+                    int max_pages = (cmds_size + 2) / 3;
+                    if (max_pages <= 0) max_pages = 1;
 
-            if (changed) {
-                help_sessions_[e.id] = session;
-                lock.unlock();
+                    if (session.current_page_idx > 0) {
+                        session.current_page_idx--;
+                    } else {
+                        session.current_page_idx = max_pages - 1;
+                    }
+                    changed = true;
+                }
+                // ▶ / ➡: Next Page in Category
+                else if (emoji == "▶" || emoji == "➡") {
+                    const std::string& cat = categories[session.current_category_idx];
+                    auto cit = commands_by_cat.find(cat);
+                    int cmds_size = (cit != commands_by_cat.end()) ? static_cast<int>(cit->second.size()) : 0;
+                    int max_pages = (cmds_size + 2) / 3;
+                    if (max_pages <= 0) max_pages = 1;
 
-                auto payload = render_help_page(bot, categories, commands_by_cat, session, prefix);
-                bot.edit_message(e.channel_id, e.id, payload, [&bot, e](auto, bool) {
-                    bot.unreact_from_message(e.channel_id, e.id, e.emoji_id, e.user_id);
-                });
-            } else {
-                lock.unlock();
-                bot.unreact_from_message(e.channel_id, e.id, e.emoji_id, e.user_id);
+                    if (session.current_page_idx < max_pages - 1) {
+                        session.current_page_idx++;
+                    } else {
+                        session.current_page_idx = 0;
+                    }
+                    changed = true;
+                }
+                // 🟦: Quick Switch Prompt
+                else if (emoji == "🟦" || emoji == "U+1F7E6") {
+                    {
+                        std::lock_guard<std::mutex> prompt_lock(prompt_mutex_);
+                        pending_prompts_[channel_id] = {msg_id, user_id};
+                    }
+                    stoatpp::models::MessagePayload prompt_payload;
+                    prompt_payload.content = "<@" + user_id + "> enter a page number or category name to jump to:";
+                    prompt_payload.delete_after = 15;
+                    bot.send_message(channel_id, prompt_payload);
+
+                    lock.unlock();
+                    if (should_unreact) unreact_with_tracking();
+                    return;
+                }
+
+                if (changed) {
+                    it->second.current_category_idx = session.current_category_idx;
+                    it->second.current_page_idx = session.current_page_idx;
+                    auto payload = render_help_page(bot, categories, commands_by_cat, session, prefix);
+                    lock.unlock();
+
+                    bot.edit_message(channel_id, msg_id, payload, [should_unreact, unreact_with_tracking](auto, bool) {
+                        if (should_unreact) unreact_with_tracking();
+                    });
+                } else {
+                    lock.unlock();
+                    if (should_unreact) unreact_with_tracking();
+                }
+            } catch (const std::exception& ex) {
+                std::cerr << "[bronx help error] Exception in reaction handler: " << ex.what() << "\n";
             }
+        };
+
+        bot.on_message_react([handle_help_nav](const stoatpp::events::MessageReact& e) {
+            handle_help_nav(e.channel_id, e.id, e.user_id, e.emoji_id, true);
+        });
+
+        bot.on_message_unreact([this, &bot, handle_help_nav](const stoatpp::events::MessageUnreact& e) {
+            if (e.user_id == bot.current_user().id) return;
+            std::string key = e.id + ":" + e.user_id + ":" + e.emoji_id;
+            {
+                std::lock_guard<std::mutex> l(help_mutex_);
+                auto it = pending_bot_unreacts_.find(key);
+                if (it != pending_bot_unreacts_.end()) {
+                    if (--it->second <= 0) pending_bot_unreacts_.erase(it);
+                    return;
+                }
+            }
+            handle_help_nav(e.channel_id, e.id, e.user_id, e.emoji_id, false);
         });
 
         bot.on_message([this, &bot](const stoatpp::events::Message& e) {
@@ -586,64 +613,26 @@ public:
                 if (session_it == help_sessions_.end()) return;
 
                 auto session = session_it->second;
+                if (session.categories.empty()) return;
+                const auto& categories = session.categories;
+                const auto& commands_by_cat = session.commands_by_cat;
 
-                std::optional<stoatpp::models::Member> mem_opt;
-                if (!e.server_id.empty()) {
-                    mem_opt = bot.get_member(e.server_id, e.author.id);
+                if (session.current_category_idx < 0 ||
+                    session.current_category_idx >= static_cast<int>(categories.size())) {
+                    session.current_category_idx = 0;
+                    session.current_page_idx = 0;
                 }
-
-                auto has_cmd_permission_msg = [&](const stoatpp::Command& cmd) -> bool {
-                    if (cmd.required_permissions == 0) return true;
-                    if (e.server_id.empty()) return false;
-                    if (!mem_opt) return false;
-                    auto server = bot.get_server(e.server_id);
-                    if (!server) return false;
-                    return bot.has_permission(*server, *mem_opt, cmd.required_permissions);
-                };
-
-                auto all_cmds = bot.get_commands();
-                std::unordered_map<std::string, std::vector<stoatpp::Command>> commands_by_cat;
-                std::vector<std::string> categories;
-                bool is_owner = bot.is_owner(e.author.id);
-                for (const auto& cmd : all_cmds) {
-                    if (cmd.category == "Owner" && !is_owner) continue;
-                    if (!has_cmd_permission_msg(cmd)) continue;
-                    if (!e.server_id.empty() && g_db) {
-                        std::string cmd_name = cmd.name;
-                        std::string mod_name = cmd.category;
-                        std::transform(cmd_name.begin(), cmd_name.end(), cmd_name.begin(), ::tolower);
-                        std::transform(mod_name.begin(), mod_name.end(), mod_name.begin(), ::tolower);
-                        if (g_db->is_disabled(e.server_id, cmd_name, mod_name)) {
-                            continue;
-                        }
-                    }
-                    std::string cat = cmd.category.empty() ? "General" : cmd.category;
-                    commands_by_cat[cat].push_back(cmd);
-                }
-                for (const auto& pair : commands_by_cat) {
-                    categories.push_back(pair.first);
-                }
-                std::sort(categories.begin(), categories.end(), [](const std::string& a, const std::string& b) {
-                    if (a == "General") return true;
-                    if (b == "General") return false;
-                    return a < b;
-                });
-                for (auto& pair : commands_by_cat) {
-                    std::sort(pair.second.begin(), pair.second.end(), [](const auto& a, const auto& b) {
-                        return a.name < b.name;
-                    });
-                }
-                if (categories.empty()) return;
 
                 std::string prefix = session.prefix.empty() ? bot.config().command_prefix : session.prefix;
 
                 bool changed = false;
                 try {
                     int page_num = std::stoi(input);
-                    std::string cat = categories[session.current_category_idx];
-                    int cmds_size = commands_by_cat[cat].size();
+                    const std::string& cat = categories[session.current_category_idx];
+                    auto cit = commands_by_cat.find(cat);
+                    int cmds_size = (cit != commands_by_cat.end()) ? static_cast<int>(cit->second.size()) : 0;
                     int max_pages = (cmds_size + 2) / 3;
-                    if (max_pages == 0) max_pages = 1;
+                    if (max_pages <= 0) max_pages = 1;
                     
                     if (page_num >= 1 && page_num <= max_pages) {
                         session.current_page_idx = page_num - 1;
@@ -658,7 +647,7 @@ public:
                     bool found = false;
                     for (size_t i = 0; i < categories.size(); ++i) {
                         if (to_lower(categories[i]) == input) {
-                            session.current_category_idx = i;
+                            session.current_category_idx = static_cast<int>(i);
                             session.current_page_idx = 0;
                             changed = true;
                             found = true;
@@ -674,11 +663,12 @@ public:
                 }
 
                 if (changed) {
-                    help_sessions_[target_msg_id] = session;
+                    session_it->second.current_category_idx = session.current_category_idx;
+                    session_it->second.current_page_idx = session.current_page_idx;
+                    auto payload = render_help_page(bot, categories, commands_by_cat, session, prefix);
                     lock.unlock();
                     
                     bot.delete_message(e.channel_id, e.id);
-                    auto payload = render_help_page(bot, categories, commands_by_cat, session, prefix);
                     bot.edit_message(e.channel_id, target_msg_id, payload);
                 }
             }
@@ -730,15 +720,24 @@ private:
         const HelpSession& session,
         const std::string& prefix
     ) {
-        std::string cat = categories[session.current_category_idx];
-        const auto& cmds = commands_by_cat.at(cat);
+        if (categories.empty()) {
+            stoatpp::models::MessagePayload empty_payload;
+            empty_payload.content = "No commands available.";
+            return empty_payload;
+        }
+        int cat_idx = session.current_category_idx;
+        if (cat_idx < 0 || cat_idx >= static_cast<int>(categories.size())) cat_idx = 0;
+        const std::string& cat = categories[cat_idx];
+        auto cit = commands_by_cat.find(cat);
+        static const std::vector<stoatpp::Command> kEmptyCmds;
+        const auto& cmds = (cit != commands_by_cat.end()) ? cit->second : kEmptyCmds;
 
         int commands_per_page = 3;
-        int max_pages = (cmds.size() + commands_per_page - 1) / commands_per_page;
-        if (max_pages == 0) max_pages = 1;
+        int max_pages = (static_cast<int>(cmds.size()) + commands_per_page - 1) / commands_per_page;
+        if (max_pages <= 0) max_pages = 1;
 
         int page = session.current_page_idx;
-        if (page >= max_pages) page = 0;
+        if (page < 0 || page >= max_pages) page = 0;
 
         stoatpp::models::MessagePayload payload;
         payload.content = " ";
@@ -747,20 +746,20 @@ private:
         embed.set_colour(0x5865F2)
              .set_title("Help — " + cat + " (" + std::to_string(page + 1) + "/" + std::to_string(max_pages) + ")");
 
-        std::string desc = "";
+        std::string body = "";
 
-        size_t start_idx = page * commands_per_page;
+        size_t start_idx = static_cast<size_t>(page) * commands_per_page;
         for (size_t i = start_idx; i < start_idx + commands_per_page && i < cmds.size(); ++i) {
             const auto& cmd = cmds[i];
-            desc += "• **" + prefix + cmd.name + "**";
+            body += "• **" + prefix + cmd.name + "**";
             if (!cmd.aliases.empty()) {
-                desc += " *(aliases: ";
+                body += " *(aliases: ";
                 for (size_t a = 0; a < cmd.aliases.size(); ++a) {
-                    desc += "`" + prefix + cmd.aliases[a] + "`" + (a + 1 < cmd.aliases.size() ? ", " : "");
+                    body += "`" + prefix + cmd.aliases[a] + "`" + (a + 1 < cmd.aliases.size() ? ", " : "");
                 }
-                desc += ")*";
+                body += ")*";
             }
-            desc += "\n";
+            body += "\n";
 
             std::string syntax = prefix + cmd.name;
             if (!cmd.args.empty()) {
@@ -770,29 +769,42 @@ private:
             } else if (!cmd.usage.empty()) {
                 syntax = cmd.usage;
             }
-            desc += "  *syntax:* `" + syntax + "`\n";
+            body += "  *syntax:* `" + syntax + "`\n";
 
             if (!cmd.description.empty()) {
-                desc += "  *description:* " + cmd.description + "\n";
+                body += "  *description:* " + cmd.description + "\n";
             }
 
             if (!cmd.subcommands.empty()) {
-                for (const auto& sub : cmd.subcommands) {
-                    desc += "  - `" + sub + "`\n";
+                body += "  *subcommands:* ";
+                for (size_t s = 0; s < cmd.subcommands.size(); ++s) {
+                    if (s > 0) body += ", ";
+                    body += "`" + cmd.subcommands[s] + "`";
                 }
+                body += "\n";
             }
-            desc += "\n";
+            body += "\n";
         }
 
-        desc += "--- \n**categories:** ";
+        std::string footer = "--- \n**categories:** ";
         for (size_t i = 0; i < categories.size(); ++i) {
             std::string display_name = categories[i];
-            if (i == static_cast<size_t>(session.current_category_idx)) {
-                desc += "__**[" + display_name + "]**__";
+            if (i == static_cast<size_t>(cat_idx)) {
+                footer += "__**[" + display_name + "]**__";
             } else {
-                desc += display_name;
+                footer += display_name;
             }
-            if (i + 1 < categories.size()) desc += " · ";
+            if (i + 1 < categories.size()) footer += " · ";
+        }
+
+        constexpr size_t kMaxEmbedDesc = 1950;
+        std::string desc;
+        if (body.size() + footer.size() <= kMaxEmbedDesc) {
+            desc = body + footer;
+        } else if (footer.size() + 10 < kMaxEmbedDesc) {
+            desc = clamp_utf8(body, kMaxEmbedDesc - footer.size() - 2) + "\n\n" + footer;
+        } else {
+            desc = clamp_utf8(body + footer, kMaxEmbedDesc);
         }
 
         embed.set_description(desc);

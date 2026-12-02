@@ -8,12 +8,84 @@
 #include <algorithm>
 #include <iostream>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <mutex>
+#include <unordered_map>
 
 namespace bronx::cogs {
 
 class EconomyModule : public stoatpp::bot_module {
 private:
+    struct GeneralShopSession {
+        int current_page = 0;
+        std::string user_id;
+        std::string prefix = ".";
+        std::vector<std::string> pages;
+    };
+
+    std::unordered_map<std::string, GeneralShopSession> general_shop_sessions_;
+    std::unordered_map<std::string, int> general_shop_bot_unreacts_;
+    std::mutex general_shop_mutex_;
+
+    static std::string format_leaderboard_number(int64_t value) {
+        bool neg = value < 0;
+        uint64_t abs_val = neg
+            ? static_cast<uint64_t>(-(value + 1)) + 1ULL
+            : static_cast<uint64_t>(value);
+
+        // Switch to scientific notation at 1e9 (1 billion)
+        if (abs_val >= 1000000000ULL) {
+            double d = static_cast<double>(abs_val);
+            int exp = static_cast<int>(std::floor(std::log10(d)));
+            double mantissa = d / std::pow(10.0, exp);
+            // Handle rounding edge case where mantissa rounds to 10.00
+            if (mantissa >= 9.995) {
+                mantissa /= 10.0;
+                exp += 1;
+            }
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.2f", mantissa);
+            std::string m(buf);
+            // Trim trailing zeros after decimal point (e.g. 5.00 -> 5, 1.50 -> 1.5)
+            if (m.find('.') != std::string::npos) {
+                while (!m.empty() && m.back() == '0') m.pop_back();
+                if (!m.empty() && m.back() == '.') m.pop_back();
+            }
+            return (neg ? "-" : "") + m + "e" + std::to_string(exp);
+        }
+
+        // Format smaller numbers with commas
+        std::string digits = std::to_string(abs_val);
+        std::string out;
+        out.reserve(digits.size() + digits.size() / 3 + (neg ? 1 : 0));
+        if (neg) out.push_back('-');
+        size_t len = digits.size();
+        for (size_t i = 0; i < len; ++i) {
+            if (i > 0 && (len - i) % 3 == 0) out.push_back(',');
+            out.push_back(digits[i]);
+        }
+        return out;
+    }
+
+    static std::string clamp_embed_desc(const std::string& s, size_t max_bytes = 1950) {
+        if (s.size() <= max_bytes) return s;
+        size_t len = max_bytes > 3 ? max_bytes - 3 : max_bytes;
+        while (len > 0 && (static_cast<unsigned char>(s[len]) & 0xC0) == 0x80) {
+            --len;
+        }
+        return s.substr(0, len) + "...";
+    }
+
+    static std::string normalize_emoji(std::string emoji) {
+        // Strip UTF-8 variation selector U+FE0F (\xEF\xB8\x8F)
+        const std::string fe0f = "\xEF\xB8\x8F";
+        size_t pos = 0;
+        while ((pos = emoji.find(fe0f, pos)) != std::string::npos) {
+            emoji.erase(pos, fe0f.size());
+        }
+        return emoji;
+    }
     std::string resolve_user_id(const std::string& arg) {
         if (arg.size() > 3 && arg.front() == '<' && arg[1] == '@' && arg.back() == '>') {
             return arg.substr(2, arg.size() - 3);
@@ -54,48 +126,121 @@ private:
         return msg.prefix.empty() ? bot.config().command_prefix : msg.prefix;
     }
 
-    void show_general_shop(stoatpp::cluster& bot,
-                           const stoatpp::events::Message& msg) {
-        if (!g_db) return;
+    stoatpp::models::MessagePayload render_general_shop_page(
+        const std::vector<std::string>& pages, int page_idx,
+        const std::string& prefix) const {
+        if (pages.empty()) {
+            stoatpp::models::MessagePayload payload;
+            payload.content = "General shop is currently empty.";
+            return payload;
+        }
+        if (page_idx < 0) page_idx = 0;
+        if (page_idx >= static_cast<int>(pages.size()))
+            page_idx = static_cast<int>(pages.size()) - 1;
 
         stoatpp::models::MessagePayload payload;
         payload.content = " ";
         stoatpp::models::Embed embed;
         embed.set_colour(0x2ECC71);
-        embed.set_title("🛒 Bronx General Economy Shop");
+        std::string title = "🛒 Bronx General Economy Shop";
+        if (pages.size() > 1) {
+            title += " (" + std::to_string(page_idx + 1) + "/" +
+                     std::to_string(pages.size()) + ")";
+        }
+        embed.set_title(title);
+
+        std::string desc = pages[page_idx];
+        if (pages.size() > 1) {
+            desc += "\n*Page " + std::to_string(page_idx + 1) + " of " +
+                    std::to_string(pages.size()) +
+                    " | React ◀ ▶ or use `" + prefix +
+                    "shop general <page>`*";
+        }
+        embed.set_description(clamp_embed_desc(desc));
+        payload.add_embed(embed);
+        if (pages.size() > 1) {
+            payload.set_interactions({"⏪", "◀", "▶", "⏩"});
+        }
+        return payload;
+    }
+
+    void show_general_shop(stoatpp::cluster& bot,
+                           const stoatpp::events::Message& msg,
+                           int requested_page = 0) {
+        if (!g_db) return;
 
         const std::string prefix = prefix_for(bot, msg);
-        std::string desc = "Buy with `" + prefix +
-                           "shop buy general <item_id> [quantity]`; activate "
-                           "owned items with `" + prefix + "use <item_id>`.\n\n";
+        const std::string header =
+            "Buy with `" + prefix +
+            "shop buy general <item_id> [quantity]`; activate "
+            "owned items with `" + prefix + "use <item_id>`.\n\n";
+        const std::string footer =
+            "\n*Check your items with `" + prefix + "inventory`.*";
 
-        desc += "🛡️ **`robbery_guard` — Robbery Guard**\n"
-                "   Price: **5,000** coins | Duration: **24 Hours**\n"
-                "   *Prevents anyone from robbing you for 24 hours while active.*\n\n";
-
-        desc += "💥 **`reverse_card` — Uno Reverse Card**\n"
-                "   Price: **15,000** coins | Duration: **24 Hours**\n"
-                "   *Gotcha trap! Anyone robbing you within 24 hours gets robbed back instead.*\n\n";
-
-        desc += "🔍 **`item_detector` — Item Detector**\n"
-                "   Price: **2,500** coins | Charges: **5 Uses**\n"
-                "   *Scans a target user to see if they have active protections or traps (`" +
-                prefix + "detect <user>`).*\n\n";
+        std::vector<std::string> entries;
+        entries.push_back(
+            "🛡️ **`robbery_guard` — Robbery Guard**\n"
+            "   Price: **5,000** coins | Duration: **24 Hours**\n"
+            "   *Prevents anyone from robbing you for 24 hours while active.*\n\n");
+        entries.push_back(
+            "💥 **`reverse_card` — Uno Reverse Card**\n"
+            "   Price: **15,000** coins | Duration: **24 Hours**\n"
+            "   *Gotcha trap! Anyone robbing you within 24 hours gets robbed back instead.*\n\n");
+        entries.push_back(
+            "🔍 **`item_detector` — Item Detector**\n"
+            "   Price: **2,500** coins | Charges: **5 Uses**\n"
+            "   *Scans a target user to see if they have active protections or traps (`" +
+            prefix + "detect <user>`).*\n\n");
 
         auto custom_items = g_db->get_custom_shop_items();
         if (!custom_items.empty()) {
-            desc += "✨ **CUSTOM SHOP ITEMS:**\n";
+            bool first_custom = true;
             for (const auto& item : custom_items) {
-                desc += "• `" + item.item_id + "` — **" + item.name + "** (" +
-                        std::to_string(item.cost) + " coins)\n   " +
-                        item.description + "\n";
+                std::string entry;
+                if (first_custom) {
+                    entry += "✨ **CUSTOM SHOP ITEMS:**\n";
+                    first_custom = false;
+                }
+                entry += "• `" + item.item_id + "` — **" + item.name + "** (" +
+                         std::to_string(item.cost) + " coins)\n";
+                if (!item.description.empty()) {
+                    entry += "   " + clamp_embed_desc(item.description, 220) + "\n";
+                }
+                entries.push_back(std::move(entry));
             }
         }
 
-        desc += "\n*Check your items with `" + prefix + "inventory`.*";
-        embed.set_description(desc);
-        payload.add_embed(embed);
-        bot.send_message(msg.channel_id, payload);
+        // Pack entries into pages strictly under Stoat's 2000-char embed description limit.
+        constexpr size_t kPageBudget = 1650;
+        std::vector<std::string> pages;
+        std::string current = header;
+        for (const auto& entry : entries) {
+            if (current.size() > header.size() &&
+                current.size() + entry.size() + footer.size() > kPageBudget) {
+                pages.push_back(current + footer);
+                current = header;
+            }
+            current += entry;
+        }
+        pages.push_back(current + footer);
+
+        int start_page = requested_page;
+        if (start_page < 0) start_page = 0;
+        if (start_page >= static_cast<int>(pages.size()))
+            start_page = static_cast<int>(pages.size()) - 1;
+
+        auto payload = render_general_shop_page(pages, start_page, prefix);
+        if (pages.size() > 1) {
+            bot.send_message(msg.channel_id, payload,
+                [this, pages, start_page, uid = msg.author.id, prefix](stoatpp::models::Message res, bool success) {
+                    if (success && !res.id.empty()) {
+                        std::lock_guard<std::mutex> lock(general_shop_mutex_);
+                        general_shop_sessions_[res.id] = {start_page, uid, prefix, pages};
+                    }
+                });
+        } else {
+            bot.send_message(msg.channel_id, payload);
+        }
     }
 
     bool route_shop_command(stoatpp::cluster& bot,
@@ -575,7 +720,7 @@ public:
                 } else {
                     int rank = 1;
                     for (const auto& u : top_entries) {
-                        desc += std::to_string(rank) + ". <@" + u.user_id + "> — **" + std::to_string(u.networth) + "** coins\n";
+                        desc += std::to_string(rank) + ". <@" + u.user_id + "> — **" + format_leaderboard_number(u.networth) + "** coins\n";
                         rank++;
                     }
                     if (!is_global) {
@@ -1293,12 +1438,29 @@ public:
                                [](unsigned char c) { return std::tolower(c); });
 
                 if (section == "general" || section == "items" || section == "economy") {
-                    if (args.size() > 1) {
+                    int page = 0;
+                    if (args.size() > 2) {
                         bot.send_message(msg.channel_id,
-                            "Use `" + prefix + "shop general` to browse general items.");
+                            "Use `" + prefix + "shop general [page]` to browse general items.");
                         return;
                     }
-                    show_general_shop(bot, msg);
+                    if (args.size() == 2) {
+                        try {
+                            size_t parsed = 0;
+                            int p = std::stoi(args[1], &parsed);
+                            if (parsed != args[1].size() || p < 1) {
+                                bot.send_message(msg.channel_id,
+                                    "Use `" + prefix + "shop general [page]` to browse general items.");
+                                return;
+                            }
+                            page = p - 1;
+                        } catch (...) {
+                            bot.send_message(msg.channel_id,
+                                "Use `" + prefix + "shop general [page]` to browse general items.");
+                            return;
+                        }
+                    }
+                    show_general_shop(bot, msg, page);
                     return;
                 }
 
@@ -1660,11 +1822,88 @@ public:
                     }
                 }
 
-                embed.set_description(desc);
+                embed.set_description(clamp_embed_desc(desc));
                 payload.add_embed(embed);
                 bot.send_message(msg.channel_id, payload);
             },
             "Economy"
+        });
+
+        auto handle_general_shop_nav = [this, &bot](const std::string& channel_id,
+                                                    const std::string& msg_id,
+                                                    const std::string& user_id,
+                                                    const std::string& raw_emoji,
+                                                    bool should_unreact) {
+            if (user_id == bot.current_user().id) return;
+            std::unique_lock<std::mutex> lock(general_shop_mutex_);
+            auto it = general_shop_sessions_.find(msg_id);
+            if (it == general_shop_sessions_.end()) return;
+
+            auto& session = it->second;
+            int max_pages = static_cast<int>(session.pages.size());
+            if (max_pages <= 1) return;
+
+            std::string emoji = normalize_emoji(raw_emoji);
+            int page = session.current_page;
+            bool changed = false;
+            if (emoji == "⏪" || emoji == "⏮") {
+                page = 0;
+                changed = true;
+            } else if (emoji == "◀" || emoji == "⬅") {
+                page = (page - 1 + max_pages) % max_pages;
+                changed = true;
+            } else if (emoji == "▶" || emoji == "➡") {
+                page = (page + 1) % max_pages;
+                changed = true;
+            } else if (emoji == "⏩" || emoji == "⏭") {
+                page = max_pages - 1;
+                changed = true;
+            }
+
+            if (changed) {
+                session.current_page = page;
+                auto pages_copy = session.pages;
+                std::string prefix_copy = session.prefix;
+                lock.unlock();
+
+                auto payload = render_general_shop_page(pages_copy, page, prefix_copy);
+                bot.edit_message(channel_id, msg_id, payload,
+                    [this, &bot, channel_id, msg_id, raw_emoji, user_id, should_unreact](auto, bool) {
+                        if (!should_unreact) return;
+                        std::string key = msg_id + ":" + user_id + ":" + raw_emoji;
+                        {
+                            std::lock_guard<std::mutex> l(general_shop_mutex_);
+                            general_shop_bot_unreacts_[key]++;
+                        }
+                        bot.unreact_from_message(channel_id, msg_id, raw_emoji, user_id,
+                            [this, key](bool ok) {
+                                if (!ok) {
+                                    std::lock_guard<std::mutex> l(general_shop_mutex_);
+                                    auto bit = general_shop_bot_unreacts_.find(key);
+                                    if (bit != general_shop_bot_unreacts_.end()) {
+                                        if (--bit->second <= 0) general_shop_bot_unreacts_.erase(bit);
+                                    }
+                                }
+                            });
+                    });
+            }
+        };
+
+        bot.on_message_react([handle_general_shop_nav](const stoatpp::events::MessageReact& e) {
+            handle_general_shop_nav(e.channel_id, e.id, e.user_id, e.emoji_id, true);
+        });
+
+        bot.on_message_unreact([this, handle_general_shop_nav](const stoatpp::events::MessageUnreact& e) {
+            std::string key = e.id + ":" + e.user_id + ":" + e.emoji_id;
+            {
+                std::lock_guard<std::mutex> l(general_shop_mutex_);
+                auto it = general_shop_bot_unreacts_.find(key);
+                if (it != general_shop_bot_unreacts_.end()) {
+                    if (--it->second <= 0) general_shop_bot_unreacts_.erase(it);
+                    return;
+                }
+            }
+            handle_general_shop_nav(e.channel_id, e.id, e.user_id, e.emoji_id, false);
         });
     }
 };

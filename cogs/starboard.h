@@ -251,7 +251,49 @@ inline std::string resolve_tokens(const std::string &pattern,
 
 inline void handle_reaction_change(stoatpp::cluster &bot,
                                    const std::string &channel_id_val,
-                                   const std::string &message_id_val) {
+                                   const std::string &message_id_val,
+                                   const std::string &emoji_id_val = "") {
+  if (!g_db)
+    return;
+
+  // Fast-path filter BEFORE making any REST call:
+  // If we know the server from channel cache, check whether it has any
+  // starboards configured and whether the reacted emoji matches any board.
+  auto cached_chan = bot.get_channel(channel_id_val);
+  if (cached_chan && cached_chan->server && !cached_chan->server->empty()) {
+    auto boards = g_db->get_starboards(*cached_chan->server);
+    if (boards.empty())
+      return;
+
+    if (!emoji_id_val.empty()) {
+      std::string cleaned_ev = clean_emoji(emoji_id_val);
+      std::string disp_ev = display_emoji(emoji_id_val);
+      bool matches_any_board = false;
+      for (const auto &board : boards) {
+        if (board.channel_id.empty())
+          continue;
+        std::stringstream ss(board.emojis);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+          if (item.empty())
+            continue;
+          std::string cleaned_cfg = clean_emoji(item);
+          std::string disp_cfg = display_emoji(item);
+          if (emoji_id_val == item || emoji_id_val == cleaned_cfg ||
+              emoji_id_val == disp_cfg || cleaned_ev == cleaned_cfg ||
+              disp_ev == disp_cfg) {
+            matches_any_board = true;
+            break;
+          }
+        }
+        if (matches_any_board)
+          break;
+      }
+      if (!matches_any_board)
+        return;
+    }
+  }
+
   std::thread([bot_ptr = &bot, channel_id = channel_id_val,
                message_id = message_id_val]() {
     try {
@@ -1310,7 +1352,7 @@ public:
     // Gateway event handling for Starboards
     bot.on_message_react([&bot](const stoatpp::events::MessageReact &e) {
       try {
-        starboard_helpers::handle_reaction_change(bot, e.channel_id, e.id);
+        starboard_helpers::handle_reaction_change(bot, e.channel_id, e.id, e.emoji_id);
       } catch (const std::exception &err) {
         std::cout << "[bronx starboard error] Exception in on_message_react: "
                   << err.what() << "\n";
@@ -1319,7 +1361,7 @@ public:
 
     bot.on_message_unreact([&bot](const stoatpp::events::MessageUnreact &e) {
       try {
-        starboard_helpers::handle_reaction_change(bot, e.channel_id, e.id);
+        starboard_helpers::handle_reaction_change(bot, e.channel_id, e.id, e.emoji_id);
       } catch (const std::exception &err) {
         std::cout << "[bronx starboard error] Exception in on_message_unreact: "
                   << err.what() << "\n";

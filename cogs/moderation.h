@@ -1657,6 +1657,646 @@ public:
             "Moderation",
             stoatpp::permissions::ManageServer
         });
+
+        bot.register_command({
+            "category",
+            {"catperms", "cat"},
+            "bulk-edit channel permissions across an entire category using quick presets.",
+            "<list|private|readonly|lock|unlock|reset> <category> [| role1, role2...]",
+            {"<action>", "[category]", "[roles...]"},
+            [](stoatpp::cluster& bot, const stoatpp::events::Message& msg, const std::vector<std::string>& args) {
+                std::cout << "[bronx command] handling category...\n";
+                if (msg.server_id.empty()) {
+                    bot.send_message(msg.channel_id, "this command can only be used inside a server.");
+                    return;
+                }
+
+                auto server = bot.get_server(msg.server_id);
+                auto mem_opt = bot.get_member(msg.server_id, msg.author.id);
+                if (server && mem_opt) {
+                    if (!bot.has_permission(*server, *mem_opt, stoatpp::permissions::ManagePermissions)) {
+                        bot.send_message(msg.channel_id, "permission error: you need Manage Permissions to bulk-edit category permissions.");
+                        return;
+                    }
+                }
+
+                auto to_lower = [](std::string s) {
+                    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    return s;
+                };
+                auto trim = [](std::string s) {
+                    size_t start = s.find_first_not_of(" \t\r\n");
+                    if (start == std::string::npos) return std::string();
+                    size_t end = s.find_last_not_of(" \t\r\n");
+                    return s.substr(start, end - start + 1);
+                };
+
+                auto send_usage = [&]() {
+                    std::string p = msg.prefix;
+                    stoatpp::models::MessagePayload payload;
+                    stoatpp::models::Embed embed;
+                    embed.set_title("🗂️ Category Bulk Permissions");
+                    embed.set_colour(0x4eb3ec);
+                    embed.set_description(
+                        "Apply permission presets to every channel inside a category at once.\n\n"
+                        "**Subcommands:**\n"
+                        "• `" + p + "category list` — list all categories and their channel counts\n"
+                        "• `" + p + "category private <category> [| role1, role2...]` — hide all channels from `@everyone` and allow only the listed role(s) to view\n"
+                        "• `" + p + "category readonly <category> [| role1, role2...]` — let everyone view, deny `@everyone` sending messages, and allow listed role(s) to send\n"
+                        "• `" + p + "category lock <category>` — deny `@everyone` from sending messages & adding reactions (preserves visibility)\n"
+                        "• `" + p + "category unlock <category>` — lift send/reaction lock on `@everyone`\n"
+                        "• `" + p + "category reset <category> [| role1, role2...]` — clear all permission overrides (or only for listed roles / `default`)\n\n"
+                        "**Examples:**\n"
+                        "• `" + p + "category private Moderation | See Actions`\n"
+                        "• `" + p + "category readonly Information | Moderation, Developer`\n"
+                        "• `" + p + "category lock General`\n"
+                        "• `" + p + "category reset Information`"
+                    );
+                    payload.add_embed(embed);
+                    bot.send_message(msg.channel_id, payload);
+                };
+
+                if (args.empty()) {
+                    send_usage();
+                    return;
+                }
+
+                std::string action = to_lower(args[0]);
+                if (action == "help" || action == "?") {
+                    send_usage();
+                    return;
+                }
+                if (action == "restrict" || action == "hide") action = "private";
+                else if (action == "ro" || action == "announce" || action == "info" || action == "read-only") action = "readonly";
+                else if (action == "clear") action = "reset";
+
+                if (action != "list" && action != "private" && action != "readonly" &&
+                    action != "lock" && action != "unlock" && action != "reset") {
+                    bot.send_message(msg.channel_id, bronx::emj_warning + " Unknown subcommand `" + args[0] + "`. Use `" + msg.prefix + "category` to see available presets.");
+                    return;
+                }
+
+                // Extract raw text after the subcommand so multi-word category & role names are preserved
+                std::string raw_rest;
+                {
+                    std::string content = msg.content;
+                    size_t pos = msg.prefix.size();
+                    // Skip command name
+                    while (pos < content.size() && std::isspace(static_cast<unsigned char>(content[pos]))) pos++;
+                    while (pos < content.size() && !std::isspace(static_cast<unsigned char>(content[pos]))) pos++;
+                    // Skip whitespace before subcommand
+                    while (pos < content.size() && std::isspace(static_cast<unsigned char>(content[pos]))) pos++;
+                    // Skip subcommand
+                    while (pos < content.size() && !std::isspace(static_cast<unsigned char>(content[pos]))) pos++;
+                    if (pos < content.size()) raw_rest = trim(content.substr(pos));
+                }
+
+                if (action != "list" && raw_rest.empty()) {
+                    bot.send_message(msg.channel_id, "usage: `" + msg.prefix + "category " + action + " <category>" +
+                        ((action == "private" || action == "readonly" || action == "reset") ? " [| role1, role2...]" : "") + "`");
+                    return;
+                }
+
+                std::thread([&bot, msg, action, raw_rest, to_lower, trim]() {
+                    // Fetch fresh server object so categories and roles are up to date
+                    auto srv_res = bot.rest().get_server(msg.server_id);
+                    if (!srv_res.success() || !srv_res.body.is_object()) {
+                        bot.send_message(msg.channel_id, bronx::emj_warning + " Failed to fetch server information: " + srv_res.error_message());
+                        return;
+                    }
+
+                    stoatpp::models::Server srv = stoatpp::models::Server::from_json(srv_res.body);
+
+                    struct CategoryInfo {
+                        std::string id;
+                        std::string title;
+                        std::vector<std::string> channels;
+                    };
+                    std::vector<CategoryInfo> categories;
+                    if (srv_res.body.contains("categories") && srv_res.body["categories"].is_array()) {
+                        for (const auto& c : srv_res.body["categories"]) {
+                            if (!c.is_object()) continue;
+                            CategoryInfo info;
+                            if (c.contains("id") && c["id"].is_string()) info.id = c["id"].get<std::string>();
+                            if (c.contains("title") && c["title"].is_string()) info.title = c["title"].get<std::string>();
+                            if (c.contains("channels") && c["channels"].is_array()) {
+                                for (const auto& ch : c["channels"]) {
+                                    if (ch.is_string()) info.channels.push_back(ch.get<std::string>());
+                                }
+                            }
+                            categories.push_back(std::move(info));
+                        }
+                    }
+
+                    if (action == "list") {
+                        stoatpp::models::MessagePayload payload;
+                        stoatpp::models::Embed embed;
+                        embed.set_title("🗂️ Server Categories (" + std::to_string(categories.size()) + ")");
+                        embed.set_colour(0x4eb3ec);
+                        if (categories.empty()) {
+                            embed.set_description("*This server has no channel categories.*");
+                        } else {
+                            std::string desc;
+                            for (const auto& cat : categories) {
+                                desc += "• **" + (cat.title.empty() ? "(untitled)" : cat.title) + "** — "
+                                      + std::to_string(cat.channels.size()) + " channel" + (cat.channels.size() == 1 ? "" : "s")
+                                      + " (`" + cat.id + "`)\n";
+                            }
+                            embed.set_description(desc);
+                        }
+                        payload.add_embed(embed);
+                        bot.send_message(msg.channel_id, payload);
+                        return;
+                    }
+
+                    if (categories.empty()) {
+                        bot.send_message(msg.channel_id, bronx::emj_warning + " This server has no channel categories.");
+                        return;
+                    }
+
+                    // Parse category query and optional roles string
+                    std::string cat_query;
+                    std::string roles_raw;
+
+                    auto find_category = [&](const std::string& q) -> const CategoryInfo* {
+                        std::string ql = to_lower(trim(q));
+                        if (ql.empty()) return nullptr;
+                        for (const auto& cat : categories) {
+                            if (cat.id == q || to_lower(cat.title) == ql) return &cat;
+                        }
+                        for (const auto& cat : categories) {
+                            if (to_lower(cat.title).find(ql) != std::string::npos) return &cat;
+                        }
+                        return nullptr;
+                    };
+
+                    const CategoryInfo* matched_cat = nullptr;
+                    size_t pipe_pos = raw_rest.find('|');
+                    if (pipe_pos != std::string::npos) {
+                        cat_query = trim(raw_rest.substr(0, pipe_pos));
+                        roles_raw = trim(raw_rest.substr(pipe_pos + 1));
+                        if (cat_query.size() >= 2 && cat_query.front() == '"' && cat_query.back() == '"') {
+                            cat_query = trim(cat_query.substr(1, cat_query.size() - 2));
+                        }
+                        matched_cat = find_category(cat_query);
+                    } else if (!raw_rest.empty() && raw_rest.front() == '"') {
+                        size_t close_q = raw_rest.find('"', 1);
+                        if (close_q != std::string::npos) {
+                            cat_query = trim(raw_rest.substr(1, close_q - 1));
+                            roles_raw = trim(raw_rest.substr(close_q + 1));
+                            matched_cat = find_category(cat_query);
+                        }
+                    } else if (action == "lock" || action == "unlock") {
+                        cat_query = raw_rest;
+                        matched_cat = find_category(cat_query);
+                    } else {
+                        // Try matching the longest existing category title/ID prefix (case-insensitive)
+                        std::string raw_lower = to_lower(raw_rest);
+                        size_t best_len = 0;
+                        for (const auto& cat : categories) {
+                            std::string tl = to_lower(cat.title);
+                            if (!tl.empty() && raw_lower.rfind(tl, 0) == 0 &&
+                                (raw_rest.size() == tl.size() || std::isspace(static_cast<unsigned char>(raw_rest[tl.size()])))) {
+                                if (tl.size() > best_len) {
+                                    best_len = tl.size();
+                                    matched_cat = &cat;
+                                }
+                            }
+                            if (!cat.id.empty() && raw_rest.rfind(cat.id, 0) == 0 &&
+                                (raw_rest.size() == cat.id.size() || std::isspace(static_cast<unsigned char>(raw_rest[cat.id.size()])))) {
+                                if (cat.id.size() > best_len) {
+                                    best_len = cat.id.size();
+                                    matched_cat = &cat;
+                                }
+                            }
+                        }
+                        if (matched_cat) {
+                            cat_query = raw_rest.substr(0, best_len);
+                            roles_raw = trim(raw_rest.substr(best_len));
+                        } else {
+                            // Fallback: first whitespace token is category, rest is roles
+                            size_t sp = raw_rest.find_first_of(" \t");
+                            if (sp == std::string::npos) {
+                                cat_query = raw_rest;
+                            } else {
+                                cat_query = raw_rest.substr(0, sp);
+                                roles_raw = trim(raw_rest.substr(sp + 1));
+                            }
+                            matched_cat = find_category(cat_query);
+                        }
+                    }
+
+                    if (!matched_cat) {
+                        bot.send_message(msg.channel_id, bronx::emj_warning + " Could not find category `" + cat_query + "`. Run `" + msg.prefix + "category list` to see available categories.");
+                        return;
+                    }
+
+                    if (matched_cat->channels.empty()) {
+                        bot.send_message(msg.channel_id, bronx::emj_warning + " Category **" + matched_cat->title + "** has no channels to edit.");
+                        return;
+                    }
+
+                    // Resolve role list (supports mentions <%id>/<@&id>, IDs, quoted names, comma-separated names, or single multi-word name)
+                    auto strip_role_mention = [&](std::string s) {
+                        s = trim(s);
+                        if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = trim(s.substr(1, s.size() - 2));
+                        if (s.rfind("<%", 0) == 0 && s.back() == '>') s = s.substr(2, s.size() - 3);
+                        else if (s.rfind("<@&", 0) == 0 && s.back() == '>') s = s.substr(3, s.size() - 4);
+                        else if (s.rfind("<@", 0) == 0 && s.back() == '>') s = s.substr(2, s.size() - 3);
+                        return trim(s);
+                    };
+
+                    auto resolve_single_role = [&](const std::string& token, std::string& out_id, std::string& out_name) -> bool {
+                        std::string clean = strip_role_mention(token);
+                        if (clean.empty()) return false;
+                        std::string cl = to_lower(clean);
+                        if (action == "reset" && (cl == "default" || cl == "@everyone" || cl == "everyone")) {
+                            out_id = "default";
+                            out_name = "@everyone";
+                            return true;
+                        }
+                        for (const auto& r : srv.roles) {
+                            if (r.id == clean || to_lower(r.name) == cl) {
+                                out_id = r.id;
+                                out_name = r.name;
+                                return true;
+                            }
+                        }
+                        for (const auto& r : srv.roles) {
+                            if (to_lower(r.name).find(cl) != std::string::npos) {
+                                out_id = r.id;
+                                out_name = r.name;
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+
+                    std::vector<std::pair<std::string, std::string>> target_roles; // (id, name)
+                    std::vector<std::string> unresolved_roles;
+                    auto add_unique_role = [&](const std::string& id, const std::string& name) {
+                        for (const auto& existing : target_roles) {
+                            if (existing.first == id) return;
+                        }
+                        target_roles.emplace_back(id, name);
+                    };
+
+                    if (!roles_raw.empty()) {
+                        if (roles_raw.find(',') != std::string::npos) {
+                            std::stringstream ss(roles_raw);
+                            std::string item;
+                            while (std::getline(ss, item, ',')) {
+                                item = trim(item);
+                                if (item.empty()) continue;
+                                std::string rid, rname;
+                                if (resolve_single_role(item, rid, rname)) add_unique_role(rid, rname);
+                                else unresolved_roles.push_back(item);
+                            }
+                        } else {
+                            // First try the whole roles string as a single role (e.g., "See Actions")
+                            std::string rid, rname;
+                            if (roles_raw.find('"') == std::string::npos && resolve_single_role(roles_raw, rid, rname)) {
+                                add_unique_role(rid, rname);
+                            } else {
+                                // Tokenize respecting double quotes
+                                std::vector<std::string> tokens;
+                                size_t i = 0;
+                                while (i < roles_raw.size()) {
+                                    while (i < roles_raw.size() && std::isspace(static_cast<unsigned char>(roles_raw[i]))) i++;
+                                    if (i >= roles_raw.size()) break;
+                                    if (roles_raw[i] == '"') {
+                                        size_t end_q = roles_raw.find('"', i + 1);
+                                        if (end_q == std::string::npos) {
+                                            tokens.push_back(roles_raw.substr(i + 1));
+                                            break;
+                                        }
+                                        tokens.push_back(roles_raw.substr(i + 1, end_q - i - 1));
+                                        i = end_q + 1;
+                                    } else {
+                                        size_t end_w = i;
+                                        while (end_w < roles_raw.size() && !std::isspace(static_cast<unsigned char>(roles_raw[end_w]))) end_w++;
+                                        tokens.push_back(roles_raw.substr(i, end_w - i));
+                                        i = end_w;
+                                    }
+                                }
+                                for (const auto& tok : tokens) {
+                                    std::string id2, name2;
+                                    if (resolve_single_role(tok, id2, name2)) add_unique_role(id2, name2);
+                                    else unresolved_roles.push_back(tok);
+                                }
+                            }
+                        }
+                    }
+
+                    if (!unresolved_roles.empty()) {
+                        std::string bad;
+                        for (size_t i = 0; i < unresolved_roles.size(); ++i) {
+                            bad += "`" + unresolved_roles[i] + "`" + (i + 1 < unresolved_roles.size() ? ", " : "");
+                        }
+                        bot.send_message(msg.channel_id, bronx::emj_warning + " Could not find role(s): " + bad + ". Tip: separate multiple roles with commas (e.g. `Role A, Role B`).");
+                        return;
+                    }
+
+                    auto parse_override = [](const nlohmann::json& j) -> std::pair<int64_t, int64_t> {
+                        int64_t a = 0, d = 0;
+                        if (j.is_object()) {
+                            if (j.contains("a") && j["a"].is_number()) a = j["a"].get<int64_t>();
+                            else if (j.contains("allow") && j["allow"].is_number()) a = j["allow"].get<int64_t>();
+                            if (j.contains("d") && j["d"].is_number()) d = j["d"].get<int64_t>();
+                            else if (j.contains("deny") && j["deny"].is_number()) d = j["deny"].get<int64_t>();
+                        }
+                        return {a, d};
+                    };
+
+                    // Fetch fresh invoker member and enforce permission & role-hierarchy rules
+                    bool is_owner = (srv.owner == msg.author.id);
+                    stoatpp::models::Member invoker_member;
+                    invoker_member.id = msg.author.id;
+                    if (!is_owner) {
+                        auto inv_res = bot.rest().get_server_member(msg.server_id, msg.author.id);
+                        if (inv_res.success() && inv_res.body.is_object()) {
+                            invoker_member = stoatpp::models::Member::from_json(inv_res.body);
+                        } else if (auto cached_m = bot.get_member(msg.server_id, msg.author.id)) {
+                            invoker_member = *cached_m;
+                        } else {
+                            bot.send_message(msg.channel_id, bronx::emj_warning + " Could not verify your server permissions.");
+                            return;
+                        }
+                    }
+
+                    // Sort invoker's roles from lowest priority (largest rank) to highest priority (smallest rank)
+                    std::vector<const stoatpp::models::Role*> invoker_roles;
+                    if (!is_owner) {
+                        for (const auto& rid : invoker_member.roles) {
+                            for (const auto& r : srv.roles) {
+                                if (r.id == rid) {
+                                    invoker_roles.push_back(&r);
+                                    break;
+                                }
+                            }
+                        }
+                        std::sort(invoker_roles.begin(), invoker_roles.end(),
+                            [](const stoatpp::models::Role* a, const stoatpp::models::Role* b) {
+                                return a->rank > b->rank;
+                            });
+                    }
+
+                    int invoker_highest_rank = is_owner ? -1 : srv.get_highest_rank(invoker_member);
+
+                    auto compute_server_perms = [&]() -> int64_t {
+                        if (is_owner) return ~static_cast<int64_t>(0);
+                        int64_t perms = 0;
+                        if (srv.raw.contains("default_permissions")) {
+                            const auto& dp = srv.raw["default_permissions"];
+                            if (dp.is_number()) perms = dp.get<int64_t>();
+                            else if (dp.is_object() && dp.contains("server") && dp["server"].is_number()) perms = dp["server"].get<int64_t>();
+                        }
+                        for (const auto* r : invoker_roles) {
+                            auto [ra, rd] = parse_override(r->permissions);
+                            perms |= ra;
+                            perms &= ~rd;
+                        }
+                        return perms;
+                    };
+
+                    int64_t invoker_server_perms = compute_server_perms();
+
+                    auto compute_channel_perms = [&](const nlohmann::json& ch_body) -> int64_t {
+                        if (is_owner) return ~static_cast<int64_t>(0);
+                        int64_t perms = invoker_server_perms;
+                        if (ch_body.contains("default_permissions")) {
+                            auto [da, dd] = parse_override(ch_body["default_permissions"]);
+                            perms |= da;
+                            perms &= ~dd;
+                        }
+                        if (ch_body.contains("role_permissions") && ch_body["role_permissions"].is_object()) {
+                            const auto& rp = ch_body["role_permissions"];
+                            for (const auto* r : invoker_roles) {
+                                if (rp.contains(r->id)) {
+                                    auto [ra, rd] = parse_override(rp[r->id]);
+                                    perms |= ra;
+                                    perms &= ~rd;
+                                }
+                            }
+                        }
+                        return perms;
+                    };
+
+                    auto get_role_rank = [&](const std::string& rid) -> int {
+                        for (const auto& r : srv.roles) {
+                            if (r.id == rid) return r.rank;
+                        }
+                        return 999999;
+                    };
+
+                    // Reject targeting roles equal to or higher than the invoker's highest role
+                    if (!is_owner && !target_roles.empty()) {
+                        std::vector<std::string> blocked_roles;
+                        for (const auto& [rid, rname] : target_roles) {
+                            if (rid == "default") continue;
+                            if (get_role_rank(rid) <= invoker_highest_rank) {
+                                blocked_roles.push_back(rname);
+                            }
+                        }
+                        if (!blocked_roles.empty()) {
+                            std::string list_str;
+                            for (size_t i = 0; i < blocked_roles.size(); ++i) {
+                                list_str += "**" + blocked_roles[i] + "**" + (i + 1 < blocked_roles.size() ? ", " : "");
+                            }
+                            bot.send_message(msg.channel_id, bronx::emj_warning + " Role hierarchy error: you cannot manage permissions for role(s) equal to or higher than your highest role (" + list_str + ").");
+                            return;
+                        }
+                    }
+
+                    // Determine the permission bits modified by this preset
+                    int64_t preset_required_bits = 0;
+                    if (action == "private") {
+                        preset_required_bits = stoatpp::permissions::ViewChannel | stoatpp::permissions::ReadMessageHistory;
+                    } else if (action == "readonly") {
+                        preset_required_bits = stoatpp::permissions::ViewChannel | stoatpp::permissions::SendMessages;
+                    } else if (action == "lock" || action == "unlock") {
+                        preset_required_bits = stoatpp::permissions::SendMessages | stoatpp::permissions::AddReactions;
+                    }
+
+                    int updated_channels = 0;
+                    int skipped_perm_channels = 0;
+                    int failed_channels = 0;
+                    std::string last_error;
+
+                    for (const auto& ch_id : matched_cat->channels) {
+                        bool ch_ok = true;
+                        nlohmann::json ch_body = nlohmann::json::object();
+                        auto ch_res = bot.rest().get_channel(ch_id);
+                        if (ch_res.success() && ch_res.body.is_object()) {
+                            ch_body = ch_res.body;
+                        }
+
+                        auto get_default_ov = [&]() -> std::pair<int64_t, int64_t> {
+                            if (ch_body.contains("default_permissions")) return parse_override(ch_body["default_permissions"]);
+                            return {0, 0};
+                        };
+                        auto get_role_ov = [&](const std::string& rid) -> std::pair<int64_t, int64_t> {
+                            if (ch_body.contains("role_permissions") && ch_body["role_permissions"].is_object() &&
+                                ch_body["role_permissions"].contains(rid)) {
+                                return parse_override(ch_body["role_permissions"][rid]);
+                            }
+                            return {0, 0};
+                        };
+
+                        // Only allow managing permissions the invoker actually has on this channel
+                        int64_t invoker_ch_perms = compute_channel_perms(ch_body);
+                        if (!is_owner) {
+                            int64_t must_have = stoatpp::permissions::ManagePermissions | stoatpp::permissions::ViewChannel | preset_required_bits;
+                            if ((invoker_ch_perms & must_have) != must_have) {
+                                skipped_perm_channels++;
+                                continue;
+                            }
+                        }
+
+                        if (action == "private") {
+                            auto [da, dd] = get_default_ov();
+                            da &= ~stoatpp::permissions::ViewChannel;
+                            dd |= stoatpp::permissions::ViewChannel;
+                            auto r1 = bot.rest().set_channel_permission(ch_id, "default", da, dd);
+                            if (!r1.success()) { ch_ok = false; last_error = r1.error_message(); }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+                            int64_t view_mask = stoatpp::permissions::ViewChannel | stoatpp::permissions::ReadMessageHistory;
+                            for (const auto& [rid, rname] : target_roles) {
+                                auto [ra, rd] = get_role_ov(rid);
+                                ra |= view_mask;
+                                rd &= ~view_mask;
+                                auto r2 = bot.rest().set_channel_permission(ch_id, rid, ra, rd);
+                                if (!r2.success()) { ch_ok = false; last_error = r2.error_message(); }
+                                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                            }
+                        } else if (action == "readonly") {
+                            auto [da, dd] = get_default_ov();
+                            da &= ~stoatpp::permissions::SendMessages;
+                            dd &= ~stoatpp::permissions::ViewChannel;
+                            dd |= stoatpp::permissions::SendMessages;
+                            auto r1 = bot.rest().set_channel_permission(ch_id, "default", da, dd);
+                            if (!r1.success()) { ch_ok = false; last_error = r1.error_message(); }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+                            int64_t write_mask = stoatpp::permissions::ViewChannel | stoatpp::permissions::SendMessages;
+                            for (const auto& [rid, rname] : target_roles) {
+                                auto [ra, rd] = get_role_ov(rid);
+                                ra |= write_mask;
+                                rd &= ~write_mask;
+                                auto r2 = bot.rest().set_channel_permission(ch_id, rid, ra, rd);
+                                if (!r2.success()) { ch_ok = false; last_error = r2.error_message(); }
+                                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                            }
+                        } else if (action == "lock") {
+                            int64_t lock_mask = stoatpp::permissions::SendMessages | stoatpp::permissions::AddReactions;
+                            auto [da, dd] = get_default_ov();
+                            da &= ~lock_mask;
+                            dd |= lock_mask;
+                            auto r1 = bot.rest().set_channel_permission(ch_id, "default", da, dd);
+                            if (!r1.success()) { ch_ok = false; last_error = r1.error_message(); }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        } else if (action == "unlock") {
+                            int64_t lock_mask = stoatpp::permissions::SendMessages | stoatpp::permissions::AddReactions;
+                            auto [da, dd] = get_default_ov();
+                            dd &= ~lock_mask;
+                            stoatpp::rest_client::Response r1;
+                            if (da == 0 && dd == 0) {
+                                r1 = bot.rest().delete_channel_permission(ch_id, "default");
+                            } else {
+                                r1 = bot.rest().set_channel_permission(ch_id, "default", da, dd);
+                            }
+                            if (!r1.success()) { ch_ok = false; last_error = r1.error_message(); }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        } else if (action == "reset") {
+                            bool any_skipped_override = false;
+                            if (!target_roles.empty()) {
+                                for (const auto& [rid, rname] : target_roles) {
+                                    auto [oa, od] = (rid == "default") ? get_default_ov() : get_role_ov(rid);
+                                    int64_t touched = oa | od;
+                                    if (!is_owner && (invoker_ch_perms & touched) != touched) {
+                                        any_skipped_override = true;
+                                        continue;
+                                    }
+                                    auto r1 = bot.rest().delete_channel_permission(ch_id, rid);
+                                    if (!r1.success() && r1.status_code != 404) { ch_ok = false; last_error = r1.error_message(); }
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                                }
+                            } else {
+                                if (ch_body.contains("default_permissions") && !ch_body["default_permissions"].is_null()) {
+                                    auto [da, dd] = get_default_ov();
+                                    int64_t touched = da | dd;
+                                    if (!is_owner && (invoker_ch_perms & touched) != touched) {
+                                        any_skipped_override = true;
+                                    } else {
+                                        auto r1 = bot.rest().delete_channel_permission(ch_id, "default");
+                                        if (!r1.success() && r1.status_code != 404) { ch_ok = false; last_error = r1.error_message(); }
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                                    }
+                                }
+                                if (ch_body.contains("role_permissions") && ch_body["role_permissions"].is_object()) {
+                                    for (auto& [rid, val] : ch_body["role_permissions"].items()) {
+                                        auto [ra, rd] = parse_override(val);
+                                        int64_t touched = ra | rd;
+                                        if (!is_owner && (get_role_rank(rid) <= invoker_highest_rank || (invoker_ch_perms & touched) != touched)) {
+                                            any_skipped_override = true;
+                                            continue;
+                                        }
+                                        auto r2 = bot.rest().delete_channel_permission(ch_id, rid);
+                                        if (!r2.success() && r2.status_code != 404) { ch_ok = false; last_error = r2.error_message(); }
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                                    }
+                                }
+                            }
+                            if (any_skipped_override && ch_ok) {
+                                skipped_perm_channels++;
+                            }
+                        }
+
+                        if (ch_ok) updated_channels++;
+                        else failed_channels++;
+                    }
+
+                    std::string role_summary;
+                    for (size_t i = 0; i < target_roles.size(); ++i) {
+                        role_summary += "**" + target_roles[i].second + "**" + (i + 1 < target_roles.size() ? ", " : "");
+                    }
+
+                    std::string action_desc;
+                    if (action == "private") {
+                        action_desc = "🔒 Set **" + matched_cat->title + "** to **private**" +
+                            (role_summary.empty() ? " (hidden from `@everyone`)." : " (visible to " + role_summary + ").");
+                    } else if (action == "readonly") {
+                        action_desc = "📢 Set **" + matched_cat->title + "** to **read-only**" +
+                            (role_summary.empty() ? " (viewable by everyone, sending disabled for `@everyone`)." : " (viewable by everyone; sending allowed for " + role_summary + ").");
+                    } else if (action == "lock") {
+                        action_desc = "🔒 Locked **" + matched_cat->title + "** (disabled sending & reactions for `@everyone`).";
+                    } else if (action == "unlock") {
+                        action_desc = "🔓 Unlocked **" + matched_cat->title + "** (restored sending & reactions for `@everyone`).";
+                    } else if (action == "reset") {
+                        action_desc = "🧹 Reset permission overrides in **" + matched_cat->title + "**" +
+                            (role_summary.empty() ? " (cleared default & all role overrides)." : " for " + role_summary + ".");
+                    }
+
+                    std::string summary = action_desc + "\nUpdated **" + std::to_string(updated_channels) + "/" +
+                        std::to_string(matched_cat->channels.size()) + "** channels.";
+                    if (skipped_perm_channels > 0) {
+                        summary += "\n" + bronx::emj_warning + " Skipped **" + std::to_string(skipped_perm_channels) +
+                            "** channel(s)/override(s) containing permissions you do not hold (or roles equal to/above yours).";
+                    }
+                    if (failed_channels > 0) {
+                        summary += "\n" + bronx::emj_warning + " " + std::to_string(failed_channels) + " channel(s) had errors" +
+                            (last_error.empty() ? "." : ": " + last_error);
+                    }
+
+                    log_moderation_action(bot, msg.server_id, "Category:" + action, msg.author.id, matched_cat->id,
+                        matched_cat->title, std::to_string(updated_channels) + "/" + std::to_string(matched_cat->channels.size()) + " channels", msg.channel_id);
+                    bot.send_message(msg.channel_id, summary);
+                }).detach();
+            },
+            "Moderation",
+            stoatpp::permissions::ManagePermissions
+        });
         bot.register_command({
             "pin",
             {},
